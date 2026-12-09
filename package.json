@@ -1,0 +1,35 @@
+{
+  "name": "opencode-session-finder",
+  "version": "0.6.0",
+  "description": "Content search over opencode v2 session history: /find dialog, FTS5 sidecar index, and an agent-facing search_sessions tool.",
+  "type": "module",
+  "license": "MIT",
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "session-history",
+    "search",
+    "fts5",
+    "sqlite"
+  ],
+  "files": [
+    "engine.ts",
+    "layout.ts",
+    "log.ts",
+    "server.ts",
+    "tui.tsx",
+    "build.mts",
+    "tests",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
+  "scripts": {
+    "test": "bun test",
+    "build": "bun build.mts",
+    "doctor": "bun build.mts doctor"
+  },
+  "engines": {
+    "bun": ">=1.2"
+  }
+}
