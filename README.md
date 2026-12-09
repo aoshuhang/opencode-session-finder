@@ -1,5 +1,9 @@
 # session-finder
 
+[![ci](https://github.com/aoshuhang/opencode-session-finder/actions/workflows/ci.yml/badge.svg)](https://github.com/aoshuhang/opencode-session-finder/actions/workflows/ci.yml)
+[![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![bun](https://img.shields.io/badge/bun-%E2%89%A51.4-black)](https://bun.sh)
+
 Content search over your opencode v2 session history. `/sessions` browses by
 title; this plugin finds the conversation you half-remember by what was said
 in it — your prompts, the assistant's replies, compaction summaries, titles,
@@ -38,11 +42,11 @@ live `opencode.db` is opened read-only.
 ## Install
 
 opencode v2 discovers plugins in `~/.config/opencode/plugins/`. Clone this
-repository there (replace `YOU` with your GitHub user or organisation):
+repository there:
 
 ```sh
 mkdir -p ~/.config/opencode/plugins
-git clone https://github.com/YOU/opencode-session-finder \
+git clone https://github.com/aoshuhang/opencode-session-finder \
   ~/.config/opencode/plugins/session-finder
 ```
 
@@ -231,7 +235,8 @@ bun run typecheck   # tsc --noEmit over engine/layout/log/build/tests
 CI runs the same two commands on every push and pull request. `server.ts` and
 `tui.tsx` import `@opencode/plugin` and `@opentui/*` from opencode's runtime,
 so types for those two files are only available inside a running opencode
-install.
+install. See `CONTRIBUTING.md` for the index invariants and `SECURITY.md` for
+the data-handling guarantees.
 
 Layout: `engine.ts` (index + query), `tui.tsx` (dialog), `server.ts`
 (`search_sessions` tool), `layout.ts` (display-width helpers), `log.ts`
