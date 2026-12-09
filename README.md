@@ -25,15 +25,24 @@ live `opencode.db` is opened read-only.
   ("how did we fix this last time?").
 - **Tool-call digests** — tool name, input arguments, and the leading lines of
   output/error are searchable, so "which session ran that command / hit that
-  error" is answerable. Full tool output is never indexed (see Privacy).
+  error" is answerable. File contents are excluded (see Privacy).
+
+## Requirements
+
+- opencode **v2** (developed and tested against 2.4.x–2.5.x). The plugin reads
+  the v2 SQLite storage (`session_v2`, `session_message`, `session_part`).
+- Bun **1.4+** on the machine running opencode (the TUI and the maintenance
+  CLI both use `bun:sqlite`).
+- macOS, Linux or Windows.
 
 ## Install
 
 opencode v2 discovers plugins in `~/.config/opencode/plugins/`. Clone this
-repository there:
+repository there (replace `YOU` with your GitHub user or organisation):
 
 ```sh
-git clone https://github.com/<you>/opencode-session-finder \
+mkdir -p ~/.config/opencode/plugins
+git clone https://github.com/YOU/opencode-session-finder \
   ~/.config/opencode/plugins/session-finder
 ```
 
@@ -55,7 +64,7 @@ Changes to `tui.tsx`/`engine.ts` hot-reload; changes to `server.ts` need
 |---|---|
 | `wallet refund` | both words must appear (AND) |
 | `"wallet refund"` | exact adjacent phrase |
-| `-archived` | exclude documents/titles containing the word |
+| `-archived` | exclude documents/titles containing the substring (ASCII case-insensitive) |
 | `refund \| wallet` | OR: either group may match |
 | `after:2026-11` | sessions updated in/after local November 2026 |
 | `before:2026-12-01` | sessions updated up to the end of that day |
@@ -63,7 +72,12 @@ Changes to `tui.tsx`/`engine.ts` hot-reload; changes to `server.ts` need
 
 Dates accept `YYYY`, `YYYY-MM`, `YYYY-MM-DD` (local time) and full ISO
 timestamps. Time modifiers combine with keywords or stand alone (`@7d` lists
-recent sessions from the last week).
+recent sessions from the last week). Impossible calendar values
+(`after:2026-13`, `before:2026-02-31`) are ignored rather than rolled over.
+
+`|` is the only OR operator. A literal `OR` between words is treated as another
+AND term (and, for 2–3 characters, as a word prefix), so `a OR b` searches for
+documents containing `a`, an `or…` token, and `b` — it is not FTS5 syntax.
 
 ### Dialog keys
 
@@ -82,19 +96,47 @@ Navigation and submit reuse opencode's `dialog.select.*` keybindings.
 
 Score = BM25 (0.4) + hit density (0.2) + recency with a 10-day half-life (0.3)
 + prompt-hit bonus (0.1). Density uses logical documents (a message split into
-chunks counts once), so a few hits in a focused session outrank scattered hits
-in a huge one. Subagent hits are folded into the root before ranking.
+chunks counts once) and ignores tool-call digests, so a shell-heavy session is
+not penalised for its tool history: a few hits in a focused session outrank
+scattered hits in a huge one. Subagent hits are folded into the root before
+ranking.
 
 ## What is indexed
 
 - v2 sessions only (`session_v2.version` `2.x`); v1-era and archived sessions
   never surface.
-- Prompts, assistant reply text, compaction summaries, session titles.
+- Prompts, assistant reply text and compaction summaries. Session titles are
+  matched directly against the live `session_v2` table (not stored in the
+  sidecar), so a renamed title is picked up immediately.
 - Tool parts as **bounded digests**: tool name, input JSON (first 320 chars),
-  leading output text and error (first 240 chars). Set
+  leading output text and error (first 240 chars). File contents are stripped
+  from the digest: `oldString`/`newString`/`content`/`edits` are removed from
+  tool input, and the output of `read` is never indexed. Set
   `SESSION_FINDER_INDEX_TOOLS=0` to index reply text only; existing tool docs
   require an index rebuild to disappear (delete the sidecar).
-- Not indexed: reasoning drafts, full tool output, file contents.
+- Not indexed: reasoning drafts, full tool output, and the file contents that
+  `read`, `edit` or `write` move around.
+
+## Privacy
+
+The index contains conversation text. It is stored in a `0700` directory with
+`0600` files, and `opencode.db` is never written to.
+
+What the sidecar can contain, and how to narrow it:
+
+- Prompts, replies, compaction summaries, titles.
+- Tool digests: tool name, the first 320 characters of the tool input (file
+  bodies removed from `edit`/`write`/`multiedit`, `read` output dropped), and
+  the first 240 characters of output/error for other tools. A `shell`/`bash`
+  digest therefore includes the head of that command's output — including
+  whatever the command printed. Set `SESSION_FINDER_INDEX_TOOLS=0` and delete
+  the sidecar to index replies only.
+- The usage log records query text and hit titles unless
+  `SESSION_FINDER_LOG_QUERY=0`; it also records project paths. Set
+  `SESSION_FINDER_LOG=0` to disable logging entirely.
+
+Nothing leaves the machine. Deleting the sidecar is always safe; it is
+rebuilt from `opencode.db`.
 
 ## Index & storage
 
@@ -159,23 +201,37 @@ bun build.mts doctor           # schema/permissions/watermarks/FTS integrity
 bun build.mts logs 100         # raw JSONL tail
 bun build.mts prune            # drop docs of deleted sessions
 bun build.mts vacuum           # compact the sidecar, merge FTS segments
+bun build.mts reindex          # reset watermarks and replay the whole history
 bun build.mts all              # build + prune + vacuum
 ```
 
 The usage log lives at `~/.local/state/opencode/session-finder/logs.jsonl`
 (rotated at 1 MB, two generations, `0600`). It records phase timings,
-versions, and — unless `SESSION_FINDER_LOG_QUERY=0` — query text and hit
-titles. Nothing leaves the machine.
+versions, project paths, and — unless `SESSION_FINDER_LOG_QUERY=0` — query
+text and hit titles. Nothing leaves the machine.
+
+`reindex` is the escape hatch for an index built by a version with a watermark
+bug: watermarks only move forward, so a catch-up build cannot revisit skipped
+rows. It resets `sess_wm`, `wm_msg`, `wm_part_rowid` and `sess_seeded`, then
+replays everything (about a second for a 9k-document history).
 
 ## Development
 
 Requires Bun. The test suite builds a synthetic opencode database and runs
 full engine integrations (v1/archived exclusion, title matching, subagent
-folding, chunking, tool digests, OR groups, time filters, prune):
+folding, chunking, tool digests, OR groups, time filters, seed/drain edits,
+prune):
 
 ```sh
+bun install
 bun test
+bun run typecheck   # tsc --noEmit over engine/layout/log/build/tests
 ```
+
+CI runs the same two commands on every push and pull request. `server.ts` and
+`tui.tsx` import `@opencode/plugin` and `@opentui/*` from opencode's runtime,
+so types for those two files are only available inside a running opencode
+install.
 
 Layout: `engine.ts` (index + query), `tui.tsx` (dialog), `server.ts`
 (`search_sessions` tool), `layout.ts` (display-width helpers), `log.ts`

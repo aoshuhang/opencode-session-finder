@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.6.1
+
+Correctness, privacy and packaging pass; index schema stays 11 (no rebuild).
+
+- **Fixed a watermark bug**: a message edited after `seedSessions()` but before
+  the session's first part replay was never re-indexed — its `time_created`
+  never changes, so the global scan skipped it, and the session watermark had
+  already moved past its `time_updated`. `hasSessionWork()` and the changed-
+  session select now keep a session eligible while `stage='msg'` and
+  `msg_t < time_updated`, so the delta is replayed. Regression test included.
+  Existing indexes may still miss such rows; run `bun build.mts reindex`.
+- **Density ignores tool digests**: the denominator counts only
+  user/assistant/compaction/part documents, so shell-heavy sessions are no
+  longer buried (tool docs were 64% of a real index). New
+  `docs_session_kind_idx` keeps the lookup a covering range scan.
+- **File content is stripped from tool digests**: `oldString`, `newString`,
+  `content` and `edits` are removed from tool input, and `read` output is not
+  indexed at all. `shell` output prefixes remain searchable and are documented
+  as such. New tests assert the stripping.
+- Query failures in the title and recent-list paths return `ok:false` with the
+  error instead of an empty list that looks like "no matches".
+- Title matches now fetch 100 rows per OR group (was 20, below the UI cap, so
+  they were truncated silently).
+- Invalid calendar filters (`after:2026-13`, `before:2026-02-31`) are rejected
+  instead of rolling into the next month/year.
+- Chunking keeps the paragraph separators, so indexed text matches the message
+  body at chunk boundaries.
+- `prune` also clears `sess_wm`/`sess_docs` rows of sessions that never
+  produced a document.
+- `tool_error` truncates at 240 characters like the README always said (was
+  using the 320-character input limit).
+- Title-only agent hits print `title match` instead of `0 hits`.
+- New `bun build.mts reindex` command and `bun run typecheck` script;
+  `tsconfig.json` + GitHub Actions CI; 13 `tsc --strict` errors fixed
+  (`bun:sqlite` `prepare` generics, `resolveDbPath` candidates, `build.mts`
+  row types).
+- README: requirements section (opencode v2, Bun 1.4+), accurate privacy
+  section, `-term` is a substring exclusion, and `OR` is not FTS5 syntax.
+
 ## 0.6.0
 
 Feature release; index schema 11 (transparent one-time rebuild).

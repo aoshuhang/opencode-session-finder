@@ -8,6 +8,7 @@
 //   bun build.mts logs [n]   tail the raw JSONL log
 //   bun build.mts prune      drop docs of deleted/non-v2 sessions (archived are kept)
 //   bun build.mts vacuum     compact the sidecar and merge FTS segments
+//   bun build.mts reindex    drop every watermark and replay the whole history
 //   bun build.mts all        build + prune + vacuum
 //
 // The TUI syncs incrementally on its own; this script matters after wiping
@@ -266,12 +267,16 @@ function showDoctor(): void {
 
   try {
     const stale = num(
-      engine.db
+      (engine.db
         .prepare(
-          `SELECT COUNT(*) AS c FROM sess_docs WHERE session_id NOT IN (
-             SELECT id FROM src.session_v2 WHERE version LIKE '2.%')`,
+          `SELECT COUNT(*) AS c FROM (
+             SELECT session_id FROM sess_docs
+             UNION
+             SELECT session_id FROM sess_wm
+           ) x
+           WHERE x.session_id NOT IN (SELECT id FROM src.session_v2 WHERE version LIKE '2.%')`,
         )
-        .get()?.c,
+        .get() as { c: number } | undefined)?.c,
     )
     check("stale-sessions", stale === 0, `${stale} stale`, warns)
   } catch (error) {
@@ -279,13 +284,13 @@ function showDoctor(): void {
   }
   try {
     const cursors = num(
-      engine.db
+      (engine.db
         .prepare(
           `SELECT COUNT(*) AS c FROM sess_wm w
            WHERE w.stage NOT IN ('msg','part')
               OR w.msg_t < 0 OR w.part_t < 0 OR w.part_ord < -1`,
         )
-        .get()?.c,
+        .get() as { c: number } | undefined)?.c,
     )
     check("sync-cursors", cursors === 0, `${cursors} malformed`, warns)
   } catch (error) {
@@ -293,12 +298,12 @@ function showDoctor(): void {
   }
   try {
     const orphans = num(
-      engine.db
+      (engine.db
         .prepare(
           `SELECT COUNT(*) AS c FROM docs d LEFT JOIN src.session_v2 s ON s.id = d.session_id
            WHERE s.id IS NULL OR s.version NOT LIKE '2.%'`,
         )
-        .get()?.c,
+        .get() as { c: number } | undefined)?.c,
     )
     check("orphan-docs", orphans === 0, `${orphans} orphan`, warns)
   } catch (error) {
@@ -306,13 +311,13 @@ function showDoctor(): void {
   }
   try {
     const mismatch = num(
-      engine.db
+      (engine.db
         .prepare(
           `SELECT COUNT(*) AS c FROM sess_docs sd
            WHERE sd.n != (SELECT COUNT(*) FROM docs d WHERE d.session_id = sd.session_id)
               OR sd.docs != (SELECT COUNT(*) FROM docs d WHERE d.session_id = sd.session_id AND d.chunk_idx = 0)`,
         )
-        .get()?.c,
+        .get() as { c: number } | undefined)?.c,
     )
     check("doc-counts", mismatch === 0, `${mismatch} session(s) mismatch`, warns)
   } catch (error) {
@@ -324,8 +329,12 @@ function showDoctor(): void {
       .prepare("SELECT kind, COUNT(*) AS n FROM docs GROUP BY kind ORDER BY n DESC")
       .all() as Array<{ kind: string; n: number }>
     console.log(`index-kinds: ${kinds.map((row) => `${row.kind}=${row.n}`).join(" ") || "-"}`)
-    const chunks = num(engine.db.prepare("SELECT COUNT(*) AS c FROM docs WHERE chunk_idx > 0").get()?.c)
-    const longest = num(engine.db.prepare("SELECT MAX(LENGTH(text)) AS m FROM docs").get()?.m)
+    const chunks = num(
+      (engine.db.prepare("SELECT COUNT(*) AS c FROM docs WHERE chunk_idx > 0").get() as { c: number } | undefined)?.c,
+    )
+    const longest = num(
+      (engine.db.prepare("SELECT MAX(LENGTH(text)) AS m FROM docs").get() as { m: number } | undefined)?.m,
+    )
     console.log(`index-shape: chunks=${chunks} longest=${longest} chars`)
   } catch (error) {
     check("index-shape", false, String(error), warns)
@@ -442,6 +451,20 @@ function printStatus(): void {
 
 if (command === "status") {
   printStatus()
+} else if (command === "reindex") {
+  // Watermarks can only move forward; an index built by an older version that
+  // skipped rows needs a full replay, not a catch-up.
+  const dropped = num(
+    (engine.db.prepare("SELECT COUNT(*) AS c FROM sess_wm").get() as { c: number } | undefined)?.c,
+  )
+  engine.db.run("DELETE FROM sess_wm")
+  engine.db.run("DELETE FROM meta WHERE k IN ('wm_msg','wm_part_rowid','sess_seeded')")
+  const started = performance.now()
+  const status = buildAll(engine)
+  const elapsed = (performance.now() - started).toFixed(0)
+  console.log(`reindexed ${status.indexedMessages} docs in ${elapsed}ms (${dropped} session cursor(s) reset)`)
+  printStatus()
+  logEvent("sync", { source: "cli-reindex", ...syncSnapshot() })
 } else if (command === "prune") {
   const { removed } = pruneIndex(engine)
   console.log(`pruned ${removed} stale session(s)`)

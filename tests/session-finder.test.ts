@@ -487,6 +487,61 @@ describe("indexing edge cases", () => {
   })
 })
 
+  test("a message edited after seeding but before the part drain is replayed", () => {
+    const dir = mkdtempSync(join(tmpdir(), "session-finder-seed-edit-"))
+    const path = join(dir, "opencode.db")
+    const db = new Database(path)
+    createSchema(db)
+    const base = now - 60_000
+    db.run(
+      "INSERT INTO session_v2(id, project_id, parent_id, directory, title, version, time_created, time_updated, time_archived) VALUES ('seededit','p',NULL,'/proj/seed','seed edit','2.4.3',?,?,NULL)",
+      [base, base],
+    )
+    db.run(
+      "INSERT INTO session_message(id, session_id, type, seq, time_created, time_updated, data) VALUES ('seedmsg','seededit','user',1,?,?,?)",
+      [base, base, JSON.stringify({ text: "seedoldtoken" })],
+    )
+    db.close()
+
+    const previousCache = process.env.SESSION_FINDER_CACHE
+    process.env.SESSION_FINDER_CACHE = join(dir, "cache")
+    try {
+      resetEngineCache()
+      const seeded = openEngine(path)
+      buildAll(seeded)
+      expect(search(seeded, "dir", "/proj/seed", "seedoldtoken").hits.length).toBe(1)
+
+      // Rewind to the exact state seedSessions() leaves behind: the session is
+      // seeded but its per-session replay has not run yet.
+      const side = new Database(sidecarPath())
+      side.run(
+        "UPDATE sess_wm SET time_updated = 0, stage = 'part', msg_t = ?, msg_id = '', part_t = 0, part_mid = '', part_ord = -1 WHERE session_id = 'seededit'",
+        [base],
+      )
+      side.close()
+
+      // A live reply updates the same row in place: time_created stays, the
+      // text and time_updated move. Nothing in the global time_created scan
+      // ever sees this row again.
+      const editedAt = base + 1000
+      const writer = new Database(path)
+      writer.run("UPDATE session_message SET data = ?, time_updated = ? WHERE id = 'seedmsg'", [
+        JSON.stringify({ text: "seednewtoken" }),
+        editedAt,
+      ])
+      writer.run("UPDATE session_v2 SET time_updated = ? WHERE id = 'seededit'", [editedAt])
+      writer.close()
+
+      for (let round = 0; round < 20; round++) if (!syncIndex(seeded)) break
+      expect(search(seeded, "dir", "/proj/seed", "seednewtoken").hits.length).toBe(1)
+      expect(search(seeded, "dir", "/proj/seed", "seedoldtoken").hits.length).toBe(0)
+    } finally {
+      resetEngineCache()
+      process.env.SESSION_FINDER_CACHE = previousCache
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
 describe("0.5.4 hardening", () => {
   function addSession(
     db: Database,
@@ -756,6 +811,139 @@ describe("0.5.4 hardening", () => {
       expect(engineStatus(engine).pending).toBe(false)
       expect(search(engine, "anywhere", "", "secondunique").hits[0]?.sessionId).toBe("s")
     })
+  })
+})
+
+describe("0.6.1 hardening", () => {
+  test("tool digests drop edited file content and read output", () => {
+    const dir = mkdtempSync(join(tmpdir(), "session-finder-tool-privacy-"))
+    const path = join(dir, "opencode.db")
+    const db = new Database(path)
+    createSchema(db)
+    db.run(
+      "INSERT INTO session_v2(id, project_id, parent_id, directory, title, version, time_created, time_updated, time_archived) VALUES ('privacy','p',NULL,'/proj/privacy','privacy','2.4.3',?,?,NULL)",
+      [now, now],
+    )
+    db.run(
+      "INSERT INTO session_message(id, session_id, type, seq, time_created, time_updated, data) VALUES ('pm1','privacy','user',1,?,?,?)",
+      [now, now, JSON.stringify({ text: "privacy probe" })],
+    )
+    const part = db.prepare(
+      "INSERT INTO session_part(message_id, ordinal, session_id, type, time_created, time_updated, data) VALUES ('pm1', ?, 'privacy', 'tool', ?, ?, ?)",
+    )
+    part.run(
+      1,
+      now,
+      now,
+      JSON.stringify({
+        type: "tool",
+        name: "edit",
+        state: {
+          status: "completed",
+          input: { path: "/proj/privacy/x.ts", oldString: "OLDSECRETLINE", newString: "NEWSECRETLINE" },
+          content: [{ type: "text", text: "edited" }],
+          // A failed edit returns a diff in `error`; it must not be indexed.
+          error: "-OLDSECRETLINE +NEWSECRETLINE",
+        },
+      }),
+    )
+    part.run(
+      2,
+      now,
+      now,
+      JSON.stringify({
+        type: "tool",
+        name: "read",
+        state: {
+          status: "completed",
+          input: { path: "/proj/privacy/y.ts" },
+          content: [{ type: "text", text: "READFILECONTENTLINE" }],
+        },
+      }),
+    )
+    db.close()
+
+    const previousCache = process.env.SESSION_FINDER_CACHE
+    process.env.SESSION_FINDER_CACHE = join(dir, "cache")
+    try {
+      resetEngineCache()
+      const engine = openEngine(path)
+      buildAll(engine)
+      const texts = engine.db.prepare("SELECT text FROM docs WHERE kind = 'tool'").all() as Array<{ text: string }>
+      const joined = texts.map((row) => row.text).join("\n")
+      expect(joined).toContain("tool edit")
+      expect(joined).toContain("/proj/privacy/x.ts")
+      expect(joined).not.toContain("OLDSECRETLINE")
+      expect(joined).not.toContain("NEWSECRETLINE")
+      expect(joined).not.toContain("READFILECONTENTLINE")
+    } finally {
+      resetEngineCache()
+      process.env.SESSION_FINDER_CACHE = previousCache
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("prune also clears cursors of sessions that never produced docs", () => {
+    const dir = mkdtempSync(join(tmpdir(), "session-finder-prune-ghost-"))
+    const path = join(dir, "opencode.db")
+    const db = new Database(path)
+    createSchema(db)
+    db.run(
+      "INSERT INTO session_v2(id, project_id, parent_id, directory, title, version, time_created, time_updated, time_archived) VALUES ('ghost','p',NULL,'/proj/ghost','ghost','2.4.3',?,?,NULL)",
+      [now, now],
+    )
+    db.close()
+
+    const previousCache = process.env.SESSION_FINDER_CACHE
+    process.env.SESSION_FINDER_CACHE = join(dir, "cache")
+    try {
+      resetEngineCache()
+      const engine = openEngine(path)
+      buildAll(engine)
+      const before = engine.db.prepare("SELECT COUNT(*) AS c FROM sess_wm WHERE session_id = 'ghost'").get() as { c: number }
+      expect(before.c).toBe(1)
+
+      const writer = new Database(path)
+      writer.run("DELETE FROM session_v2 WHERE id = 'ghost'")
+      writer.close()
+
+      expect(pruneIndex(engine).removed).toBeGreaterThanOrEqual(1)
+      const after = engine.db.prepare("SELECT COUNT(*) AS c FROM sess_wm WHERE session_id = 'ghost'").get() as { c: number }
+      expect(after.c).toBe(0)
+    } finally {
+      resetEngineCache()
+      process.env.SESSION_FINDER_CACHE = previousCache
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("invalid calendar filters are dropped instead of rolling over", () => {
+    expect(tokenize("after:2026-13", now).after).toBeUndefined()
+    expect(tokenize("before:2026-02-31", now).before).toBeUndefined()
+    expect(tokenize("after:2026-02", now).after).toBe(new Date(2026, 1, 1).getTime())
+    expect(tokenize("before:2026-02-28", now).before).toBe(new Date(2026, 2, 1).getTime() - 1)
+  })
+
+  test("a title-only hit is labelled instead of reporting zero hits", () => {
+    const text = formatHitsForAgent(
+      [
+        {
+          sessionId: "s",
+          title: "renamed session",
+          directory: "/proj/a",
+          timeUpdated: now,
+          msgCount: 0,
+          promptHits: 0,
+          replyHits: 0,
+          subSessions: 0,
+          snippet: "",
+          score: 0.1,
+        },
+      ],
+      false,
+    )
+    expect(text).toContain("title match")
+    expect(text).not.toContain("0 hits")
   })
 })
 

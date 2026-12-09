@@ -1,6 +1,6 @@
 {
   "name": "opencode-session-finder",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Content search over opencode v2 session history: /find dialog, FTS5 sidecar index, and an agent-facing search_sessions tool.",
   "type": "module",
   "license": "MIT",
@@ -19,6 +19,7 @@
     "server.ts",
     "tui.tsx",
     "build.mts",
+    "tsconfig.json",
     "tests",
     "README.md",
     "LICENSE",
@@ -26,10 +27,16 @@
   ],
   "scripts": {
     "test": "bun test",
+    "typecheck": "tsc --noEmit",
     "build": "bun build.mts",
-    "doctor": "bun build.mts doctor"
+    "doctor": "bun build.mts doctor",
+    "reindex": "bun build.mts reindex"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.2.0",
+    "typescript": "^5.9.0"
   },
   "engines": {
-    "bun": ">=1.2"
+    "bun": ">=1.4"
   }
 }

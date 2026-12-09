@@ -197,12 +197,13 @@ export function sidecarPath(): string {
 }
 
 export function resolveDbPath(explicit?: string): string {
-  const candidates = (explicit ? [explicit] : []).concat([
+  const candidates: Array<string | undefined> = [
+    ...(explicit ? [explicit] : []),
     process.env.OPENCODE_DB,
     join(process.env.XDG_DATA_HOME || join(homedir(), ".local", "share"), "opencode", "opencode.db"),
     join(homedir(), ".local", "share", "opencode", "opencode.db"),
     join(homedir(), ".local", "state", "opencode", "opencode.db"),
-  ])
+  ]
   for (const p of candidates) {
     if (p && existsSync(p) && statSync(p).isFile()) return p
   }
@@ -233,6 +234,9 @@ function stmt(engine: Engine, sql: string, pool: "sync" | "search" = "sync"): an
   const cached = bucket.get(sql)
   if (cached) return cached
   if (bucket.size > (pool === "search" ? 64 : 512)) bucket.clear()
+  // Clearing drops the references; bun:sqlite finalizes on GC. Calling
+  // finalize() here would risk freeing a statement that an outer call is
+  // still stepping, and the caches are bounded anyway.
   const created = engine.db.prepare(sql)
   bucket.set(sql, created)
   return created
@@ -362,8 +366,8 @@ export function openEngine(explicitDb?: string, log?: (m: string) => void): Engi
     // time. Keep version check + DROP/CREATE/meta in one transaction so a
     // concurrent rebuild cannot interleave or run twice off a stale read.
     const setup = engine.db.transaction(() => {
-      const metaVer = Number(engine.db.prepare<MetaRow>("SELECT v FROM meta WHERE k='schema'").get()?.v || 0)
-      const metaPath = engine.db.prepare<MetaRow>("SELECT v FROM meta WHERE k='src_path'").get()?.v
+      const metaVer = Number((engine.db.prepare("SELECT v FROM meta WHERE k='schema'").get() as MetaRow | undefined)?.v || 0)
+      const metaPath = (engine.db.prepare("SELECT v FROM meta WHERE k='src_path'").get() as MetaRow | undefined)?.v
       const rebuild = metaVer !== SCHEMA_VERSION || metaPath !== p
       if (rebuild) log?.(`(re)building index for ${p}`)
       if (rebuild) {
@@ -384,6 +388,7 @@ export function openEngine(explicitDb?: string, log?: (m: string) => void): Engi
           chunk_idx INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS docs_session_idx ON docs (session_id);
+        CREATE INDEX IF NOT EXISTS docs_session_kind_idx ON docs (session_id, kind);
         CREATE TABLE IF NOT EXISTS sess_docs (
           session_id TEXT PRIMARY KEY,
           n INTEGER NOT NULL,
@@ -524,7 +529,9 @@ function chunkText(text: string, max: number): string[] {
     if (cut < Math.floor(max / 2)) cut = rest.lastIndexOf("\n", max)
     if (cut < Math.floor(max / 2)) cut = max
     chunks.push(rest.slice(0, cut))
-    rest = rest.slice(cut).replace(/^\n+/, "")
+    // Keep the separator in the next chunk: dropping it made the indexed text
+    // differ from the message body at every chunk boundary.
+    rest = rest.slice(cut)
   }
   if (rest) chunks.push(rest)
   return chunks
@@ -817,9 +824,18 @@ const PART_COLUMNS = `p.message_id AS message_id, p.ordinal AS ordinal,
        p.session_id AS session_id, p.time_updated AS time_updated, p.type AS part_type,
        CASE WHEN json_valid(p.data) THEN json_extract(p.data, '$.text') END AS text,
        CASE WHEN json_valid(p.data) THEN json_extract(p.data, '$.name') END AS tool_name,
-       CASE WHEN json_valid(p.data) THEN substr(json_extract(p.data, '$.state.input'), 1, ${TOOL_INPUT_CHARS}) END AS tool_input,
-       CASE WHEN json_valid(p.data) THEN substr(json_extract(p.data, '$.state.content[0].text'), 1, ${TOOL_OUTPUT_CHARS}) END AS tool_output,
-       CASE WHEN json_valid(p.data) THEN substr(json_extract(p.data, '$.state.error'), 1, ${TOOL_INPUT_CHARS}) END AS tool_error`
+       CASE
+         WHEN NOT json_valid(p.data) THEN NULL
+         WHEN json_type(p.data, '$.state.input') = 'object'
+           THEN substr(json_remove(json_extract(p.data, '$.state.input'),
+                       '$.oldString', '$.newString', '$.content', '$.edits'), 1, ${TOOL_INPUT_CHARS})
+         ELSE substr(json_extract(p.data, '$.state.input'), 1, ${TOOL_INPUT_CHARS})
+       END AS tool_input,
+       CASE WHEN json_valid(p.data) AND json_extract(p.data, '$.name') <> 'read'
+         THEN substr(json_extract(p.data, '$.state.content[0].text'), 1, ${TOOL_OUTPUT_CHARS}) END AS tool_output,
+       CASE WHEN json_valid(p.data)
+             AND json_extract(p.data, '$.name') NOT IN ('read', 'edit', 'write', 'multiedit')
+         THEN substr(json_extract(p.data, '$.state.error'), 1, ${TOOL_OUTPUT_CHARS}) END AS tool_error`
 
 function ingestPartBatch(engine: Engine, deadline: number, charBudget: number): BatchResult {
   const wm = readPartWatermark(engine)
@@ -861,7 +877,9 @@ function hasSessionWork(engine: Engine): boolean {
     engine,
     `SELECT 1 AS x FROM src.session_v2 v
      LEFT JOIN sess_wm w ON w.session_id = v.id
-     WHERE v.version LIKE '2.%' AND v.time_updated > COALESCE(w.time_updated, 0)
+     WHERE v.version LIKE '2.%'
+       AND (v.time_updated > COALESCE(w.time_updated, 0)
+            OR (w.stage = 'msg' AND w.msg_t < w.time_updated))
        AND (COALESCE(w.time_updated, 0) = 0 OR v.time_updated <= ? OR v.time_updated > ?)
      LIMIT 1`,
   ).get(now - streamGraceMs(), now)
@@ -907,7 +925,9 @@ function ingestChangedBatch(engine: Engine, deadline: number, charBudget: number
             COALESCE(w.part_ord, -1) AS part_ord
      FROM src.session_v2 v
      LEFT JOIN sess_wm w ON w.session_id = v.id
-     WHERE v.version LIKE '2.%' AND v.time_updated > COALESCE(w.time_updated, 0)
+     WHERE v.version LIKE '2.%'
+       AND (v.time_updated > COALESCE(w.time_updated, 0)
+            OR (w.stage = 'msg' AND w.msg_t < w.time_updated))
        AND (COALESCE(w.time_updated, 0) = 0 OR v.time_updated <= ? OR v.time_updated > ?)
      ORDER BY v.time_updated
      LIMIT ?`,
@@ -991,6 +1011,9 @@ function seedSessions(engine: Engine): boolean {
   // a part updated in place between the global rowid scan and this seed would
   // otherwise sit at or below the seed timestamp and never be re-read (its
   // rowid did not change, so the global scan will not revisit it either).
+  // A message edited in that same window stays above msg_t, and
+  // hasSessionWork() keeps the session eligible after the part drain while
+  // stage='msg' and msg_t < time_updated, so the delta is replayed too.
   engine.db.run(
     `INSERT OR REPLACE INTO sess_wm(session_id, time_updated, stage, msg_t, msg_id, part_t, part_mid, part_ord)
      SELECT id, 0, 'part', time_updated, '', 0, '', -1
@@ -1209,10 +1232,10 @@ const sessionMeta = {
       // do not always bump time_updated); TOTAL(length(title)) closes that
       // hole for the cost of one covering scan (~0.2ms at 1.7k sessions).
       const stampRow = engine.db
-        .prepare<{ c: number; m: number | null; l: number | null }>(
+        .prepare(
           "SELECT COUNT(*) AS c, MAX(time_updated) AS m, TOTAL(LENGTH(title)) AS l FROM src.session_v2",
         )
-        .get()
+        .get() as { c: number; m: number | null; l: number | null } | undefined
       const stamp = `${num(stampRow?.c)}:${num(stampRow?.m)}:${num(stampRow?.l)}`
       const cached = this.cache.get(engine.attachPath)
       if (cached && cached.stamp === stamp) {
@@ -1220,10 +1243,10 @@ const sessionMeta = {
         return cached
       }
       const rows = engine.db
-        .prepare<SessionRow>(
+        .prepare(
           `SELECT id, title, directory, time_updated, parent_id FROM src.session_v2 WHERE version LIKE '2.%'`,
         )
-        .all()
+        .all() as SessionRow[]
       const byId = new Map<string, SessionMeta>()
       for (const r of rows) {
         byId.set(r.id, {
@@ -1381,15 +1404,21 @@ function parseTimeValue(raw: string, upper: boolean): number | null {
   match = /^(\d{4})-(\d{2})$/.exec(raw)
   if (match) {
     const year = Number(match[1])
-    const month = Number(match[2]) - 1
-    return upper ? localBoundary(year, month + 1, 1) - 1 : localBoundary(year, month, 1)
+    const month = Number(match[2])
+    // Reject 2026-13 instead of silently rolling into the next year.
+    if (month < 1 || month > 12) return null
+    return upper ? localBoundary(year, month, 1) - 1 : localBoundary(year, month - 1, 1)
   }
   match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw)
   if (match) {
     const year = Number(match[1])
-    const month = Number(match[2]) - 1
+    const month = Number(match[2])
     const day = Number(match[3])
-    return upper ? localBoundary(year, month, day + 1) - 1 : localBoundary(year, month, day)
+    if (month < 1 || month > 12 || day < 1 || day > 31) return null
+    // Date() rolls 2026-02-31 into March; compare it back and reject.
+    const probe = new Date(year, month - 1, day)
+    if (probe.getMonth() !== month - 1 || probe.getDate() !== day) return null
+    return upper ? localBoundary(year, month - 1, day + 1) - 1 : localBoundary(year, month - 1, day)
   }
   const iso = Date.parse(raw)
   return Number.isFinite(iso) ? iso : null
@@ -1686,10 +1715,12 @@ export function search(
   const parsed: ParsedQuery = q ? tokenize(q) : { groups: [], exclude: [] }
   if (!parsed.groups.length) {
     // Only a time filter (`@7d`, `after:…`) still lists recent sessions.
+    const recent = recentSessions(engine, scope, cwd, limit, parsed)
     return {
-      hits: recentSessions(engine, scope, cwd, limit, parsed),
+      hits: recent.hits,
       pending,
-      ok: true,
+      ok: !recent.error,
+      error: recent.error,
       metrics: { ...zero, syncMs, after: parsed.after, before: parsed.before },
     }
   }
@@ -1765,7 +1796,9 @@ export function search(
 
   const groupStarted = performance.now()
   // Title-carrying sessions join from the live table even when no doc matched.
-  const titleRows = titleMatches(engine, parsed, scope, cwd)
+  const titleResult = titleMatches(engine, parsed, scope, cwd)
+  if (titleResult.error) return { hits: [], pending, ok: false, error: titleResult.error, metrics: base }
+  const titleRows = titleResult.rows
   for (const tr of titleRows) {
     rows.push({
       session_id: tr.id,
@@ -1799,10 +1832,10 @@ function recentSessions(
   cwd: string,
   limit: number,
   filter: Pick<ParsedQuery, "after" | "before">,
-): Hit[] {
+): { hits: Hit[]; error?: string } {
   try {
     const index = sessionMeta.load(engine)
-    if (!index) return []
+    if (!index) return { hits: [] }
     const conds = ["time_archived IS NULL", "version LIKE '2.%'"]
     const args: unknown[] = []
     if (scope === "dir") {
@@ -1860,9 +1893,10 @@ function recentSessions(
       cursorT = num(last.time_updated)
       cursorId = last.id
     }
-    return hits
-  } catch {
-    return []
+    return { hits }
+  } catch (e) {
+    // A failing recent-list query must not look like an empty history.
+    return { hits: [], error: String(e instanceof Error ? e.message : e) }
   }
 }
 
@@ -1933,15 +1967,23 @@ function groupSessions(
     if (f.bestScore > worstBm25) worstBm25 = f.bestScore
   }
 
-  // One query for every folded session instead of one query per hit.
+  // One query for every folded session instead of one query per hit. Tool
+  // digests are excluded from the density denominator: shell-heavy sessions
+  // otherwise carry hundreds of tool docs and a relevant prompt hit is
+  // diluted to ~0, which buried exactly the sessions worth surfacing. The
+  // `docs_session_kind_idx` index keeps this a covering range scan.
   const roots = [...folded.keys()]
   const logicalDocs = new Map<string, number>()
   for (let offset = 0; offset < roots.length; offset += 400) {
     const slice = roots.slice(offset, offset + 400)
     const placeholders = slice.map(() => "?").join(",")
-    const counted = stmt(engine, `SELECT session_id, docs FROM sess_docs WHERE session_id IN (${placeholders})`, "search").all(
-      ...slice,
-    ) as Array<{ session_id: string; docs: number }>
+    const counted = stmt(
+      engine,
+      `SELECT session_id, COUNT(*) AS docs FROM docs
+       WHERE session_id IN (${placeholders}) AND kind <> 'tool' AND chunk_idx = 0
+       GROUP BY session_id`,
+      "search",
+    ).all(...slice) as Array<{ session_id: string; docs: number }>
     for (const row of counted) logicalDocs.set(row.session_id, num(row.docs))
   }
 
@@ -1981,7 +2023,12 @@ function groupSessions(
 }
 
 /** Sessions whose title matches any OR group (both scope and time filters). */
-function titleMatches(engine: Engine, parsed: ParsedQuery, scope: Scope, cwd: string): SessionRow[] {
+function titleMatches(
+  engine: Engine,
+  parsed: ParsedQuery,
+  scope: Scope,
+  cwd: string,
+): { rows: SessionRow[]; error?: string } {
   const conds = ["time_archived IS NULL", "title IS NOT NULL", "version LIKE '2.%'"]
   const args: unknown[] = []
   if (scope === "dir") {
@@ -2008,19 +2055,24 @@ function titleMatches(engine: Engine, parsed: ParsedQuery, scope: Scope, cwd: st
       const terms = [...group.trigram, ...group.unigram.map((term) => term.text)]
       if (!terms.length) continue
       const titleSql = terms.map(() => "title LIKE ? ESCAPE '\\'").join(" AND ")
+      // Titles are matched with LIKE while documents go through FTS, so this
+      // is the only path that can surface a session whose body never mentions
+      // the terms. 100 per group is above the UI result cap, so a normal query
+      // no longer truncates silently.
       const rows = stmt(
         engine,
         `SELECT id, title, directory, time_updated, parent_id FROM src.session_v2
          WHERE ${conds.join(" AND ")} AND ${titleSql}
          ORDER BY time_updated DESC
-         LIMIT 20`,
+         LIMIT 100`,
         "search",
       ).all(...args, ...terms.map((term) => `%${escapeLike(term)}%`)) as SessionRow[]
       for (const row of rows) if (!byId.has(row.id)) byId.set(row.id, row)
     }
-    return [...byId.values()]
-  } catch {
-    return []
+    return { rows: [...byId.values()] }
+  } catch (e) {
+    // A failed title query must not silently look like "no title matches".
+    return { rows: [], error: String(e instanceof Error ? e.message : e) }
   }
 }
 
@@ -2032,20 +2084,30 @@ export function pruneIndex(engine: Engine): { removed: number } {
   let removed = 0
   try {
     const stale = engine.db
-      .prepare<StaleSession>(
-        `SELECT DISTINCT d.session_id AS session_id FROM docs d
-         LEFT JOIN src.session_v2 s ON s.id = d.session_id
-         WHERE s.id IS NULL OR s.version NOT LIKE '2.%'`,
+      .prepare(
+        `SELECT DISTINCT session_id FROM (
+           SELECT d.session_id AS session_id FROM docs d
+             LEFT JOIN src.session_v2 s ON s.id = d.session_id
+             WHERE s.id IS NULL OR s.version NOT LIKE '2.%'
+           UNION
+           SELECT sd.session_id AS session_id FROM sess_docs sd
+             LEFT JOIN src.session_v2 s ON s.id = sd.session_id
+             WHERE s.id IS NULL OR s.version NOT LIKE '2.%'
+           UNION
+           SELECT w.session_id AS session_id FROM sess_wm w
+             LEFT JOIN src.session_v2 s ON s.id = w.session_id
+             WHERE s.id IS NULL OR s.version NOT LIKE '2.%'
+         )`,
       )
-      .all()
+      .all() as StaleSession[]
     // The common case is clean; do not take a write transaction for it.
     if (!stale.length) return { removed: 0 }
     const tx = engine.db.transaction(() => {
-      const delDocs = engine.db.prepare<FtsDeleteRow>(
+      const delDocs = engine.db.prepare(
         "SELECT id, text, cjk_text, session_id, doc_key, chunk_idx FROM docs WHERE session_id = ?",
       )
       for (const { session_id } of stale) {
-        for (const doc of delDocs.all(session_id)) {
+        for (const doc of delDocs.all(session_id) as FtsDeleteRow[]) {
           engine.db.run(
             "INSERT INTO msgfts(msgfts, rowid, text, session_id, doc_key) VALUES ('delete', ?, ?, ?, ?)",
             [doc.id, doc.text, doc.session_id, doc.doc_key],
@@ -2125,7 +2187,11 @@ export function formatHitsForAgent(hits: Hit[], pending: boolean): string {
   if (!hits.length) return pending ? "(index still catching up — no matches yet)" : "(no matching sessions)"
   const lines = hits.map((h, i) => {
     const date = localStamp(h.timeUpdated)
-    const counts = `${h.promptHits + h.replyHits} hits${h.subSessions ? ` · ${h.subSessions} subagent session(s)` : ""}`
+    const docHits = h.promptHits + h.replyHits
+    // A title-only hit has no document matches; "0 hits" reads like a bug.
+    const counts = `${docHits ? `${docHits} hits` : "title match"}${
+      h.subSessions ? ` · ${h.subSessions} subagent session(s)` : ""
+    }`
     return [
       `${i + 1}. ${oneLine(h.title) || "(untitled)"}`,
       `   session: ${h.sessionId}`,

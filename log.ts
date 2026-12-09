@@ -1,9 +1,10 @@
 /**
  * Local usage log for session-finder (JSONL, size-capped, rotated once).
  *
- * One line per event: { ts, pid, v, event, ...fields }. Written next to the
- * index so SESSION_FINDER_CACHE isolates tests too. Logging must never break
- * the UI: every failure is swallowed. `SESSION_FINDER_LOG=0` disables it.
+ * One line per event: { ts, pid, v, event, ...fields }. The default location is
+ * ~/.local/state/opencode/session-finder; SESSION_FINDER_CACHE isolates tests
+ * too. Logging must never break the UI: every failure is swallowed.
+ * `SESSION_FINDER_LOG=0` disables it.
  *
  * Covered events:
  *   plugin_setup  — plugin activated, app version, theme mode
@@ -23,14 +24,14 @@ import { dirname, join } from "node:path"
 import { homedir } from "node:os"
 import { sidecarPath } from "./engine.ts"
 
-export const PLUGIN_VERSION = "0.6.0"
+export const PLUGIN_VERSION = "0.6.1"
 
 const MAX_LOG_BYTES = 1_048_576
 const MAX_ROTATED = 2
 
 /**
  * Default: the opencode state directory. Query text and hit titles are user
- * content; the Desktop is not a safe default (sync tools, screenshots).
+ * content, so a synced folder (Desktop, iCloud) is not a safe default.
  */
 export function logDir(): string {
   if (process.env.SESSION_FINDER_LOG_DIR) return process.env.SESSION_FINDER_LOG_DIR
@@ -58,7 +59,7 @@ export function queryFields(query: string): { q?: string; qLen: number } {
   return logContentEnabled() ? { q: query.slice(0, 120), qLen: [...query].length } : { qLen: [...query].length }
 }
 
-/** Fallback when the Desktop folder cannot be created (headless machines). */
+/** Fallback next to the sidecar, for headless machines or an unwritable state dir. */
 function fallbackLogPath(): string {
   return join(dirname(sidecarPath()), "logs.jsonl")
 }
