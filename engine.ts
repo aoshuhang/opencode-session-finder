@@ -1444,7 +1444,9 @@ export function tokenize(q: string, now = Date.now()): ParsedQuery {
       const negative = Boolean(match[1] || match[3])
       const quoted = match[2] !== undefined
       const raw = quoted ? match[2] : match[4] ?? ""
-      if (!quoted) {
+      // Time filters are modifiers, not search terms. A leading "-" makes the
+      // word an exclusion instead (-after:x excludes the literal text).
+      if (!quoted && !negative) {
         if (/^after:/i.test(raw)) {
           const value = parseTimeValue(raw.slice(6), false)
           if (value != null) filter.after = value
