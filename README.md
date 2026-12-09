@@ -368,7 +368,8 @@ output (it contains no conversation text).
 ## Privacy
 
 The sidecar contains conversation text, so it is stored in a `0700` directory
-with `0600` files. `opencode.db` is attached read-only and never written to.
+with `0600` files. `opencode.db` is opened through a read-only connection and
+never written to.
 
 | Stored | Not stored |
 |---|---|

@@ -1,6 +1,6 @@
 {
   "name": "opencode-session-finder",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "description": "Content search over opencode v2 session history: /find dialog, FTS5 sidecar index, and an agent-facing search_sessions tool.",
   "type": "module",
   "license": "MIT",

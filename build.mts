@@ -266,18 +266,21 @@ function showDoctor(): void {
   }
 
   try {
-    const stale = num(
-      (engine.db
-        .prepare(
-          `SELECT COUNT(*) AS c FROM (
-             SELECT session_id FROM sess_docs
-             UNION
-             SELECT session_id FROM sess_wm
-           ) x
-           WHERE x.session_id NOT IN (SELECT id FROM src.session_v2 WHERE version LIKE '2.%')`,
-        )
-        .get() as { c: number } | undefined)?.c,
+    // Live ids are in the read-only source connection; compare in JS.
+    const live = new Set(
+      (engine.src.prepare("SELECT id FROM session_v2 WHERE version LIKE '2.%'").all() as Array<{ id: string }>).map(
+        (row) => row.id,
+      ),
     )
+    const known = engine.db
+      .prepare(
+        `SELECT DISTINCT session_id FROM (
+           SELECT session_id FROM sess_docs
+           UNION SELECT session_id FROM sess_wm
+         )`,
+      )
+      .all() as Array<{ session_id: string }>
+    const stale = known.filter((row) => !live.has(row.session_id)).length
     check("stale-sessions", stale === 0, `${stale} stale`, warns)
   } catch (error) {
     check("stale-sessions", false, String(error), warns)
@@ -297,14 +300,15 @@ function showDoctor(): void {
     check("sync-cursors", false, String(error), warns)
   }
   try {
-    const orphans = num(
-      (engine.db
-        .prepare(
-          `SELECT COUNT(*) AS c FROM docs d LEFT JOIN src.session_v2 s ON s.id = d.session_id
-           WHERE s.id IS NULL OR s.version NOT LIKE '2.%'`,
-        )
-        .get() as { c: number } | undefined)?.c,
+    const live = new Set(
+      (engine.src.prepare("SELECT id FROM session_v2 WHERE version LIKE '2.%'").all() as Array<{ id: string }>).map(
+        (row) => row.id,
+      ),
     )
+    const docSessions = engine.db.prepare("SELECT DISTINCT session_id FROM docs").all() as Array<{
+      session_id: string
+    }>
+    const orphans = docSessions.filter((row) => !live.has(row.session_id)).length
     check("orphan-docs", orphans === 0, `${orphans} orphan`, warns)
   } catch (error) {
     check("orphan-docs", false, String(error), warns)

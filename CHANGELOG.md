@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.6.2
+
+Cross-platform storage fix; index schema stays 11 (no rebuild).
+
+- **Linux: the plugin could not open the history at all.** `openEngine` attached
+  `opencode.db` as `file:...?mode=ro`, which relies on SQLite URI filenames.
+  Bun enables them on macOS but not in every Linux build, so `ATTACH` failed
+  with `unable to open database` and every search returned an engine error.
+  The source is now opened through its own read-only connection
+  (`new Database(path, { readonly: true })`); no URI, no `ATTACH`.
+- The sidecar keeps a separate writable connection. All cross-database joins
+  were removed: scope, archived state and time bounds are applied in JS from
+  the session metadata index, and `prune`/`doctor` compare live ids in JS.
+- Fixed a watermark/cursor conflation introduced during the split: the
+  session's `time_updated` and the indexed watermark are distinct fields, and
+  comparing the former as the latter made seeded sessions look permanently
+  pending (a build loop that never converged). Regression test added.
+- FTS queries no longer join `session_v2`, so the hot search path got
+  slightly cheaper; `bun build.mts reindex` on a 9k-document history takes
+  about 2 s.
+- A busy sidecar during `openEngine` is reported as `database is locked`
+  instead of a half-open engine (unchanged behaviour, verified by `doctor`).
+
 ## 0.6.1
 
 Correctness, privacy and packaging pass; index schema stays 11 (no rebuild).

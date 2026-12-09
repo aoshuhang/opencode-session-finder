@@ -16,7 +16,8 @@ your OS, and the smallest reproduction you can share. Never paste a real
 
 ## What the plugin stores
 
-- `opencode.db` is attached read-only (`?mode=ro`). The plugin cannot modify it.
+- `opencode.db` is opened through a read-only SQLite connection. The plugin
+  cannot modify it.
 - `~/.cache/opencode-session-finder/index.db` (override: `SESSION_FINDER_CACHE`)
   holds prompts, replies, compaction summaries and bounded tool-call digests.
   Directory `0700`, files `0600`. Delete it at any time.

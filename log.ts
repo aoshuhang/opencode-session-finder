@@ -24,7 +24,7 @@ import { dirname, join } from "node:path"
 import { homedir } from "node:os"
 import { sidecarPath } from "./engine.ts"
 
-export const PLUGIN_VERSION = "0.6.1"
+export const PLUGIN_VERSION = "0.6.2"
 
 const MAX_LOG_BYTES = 1_048_576
 const MAX_ROTATED = 2

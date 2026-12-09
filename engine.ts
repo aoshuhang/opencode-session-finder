@@ -12,7 +12,8 @@
  * - Ranking blends BM25, hit density (matches / session size), recency and
  *   prompt-vs-reply weighting; hits fold into root sessions so subagent
  *   traffic does not drown the parent conversation.
- * - opencode.db is attached read-only; the sidecar is derived and deletable.
+ * - opencode.db is opened through its own read-only connection; the sidecar
+ *   is derived and deletable.
  */
 
 import { Database } from "bun:sqlite"
@@ -211,7 +212,10 @@ export function resolveDbPath(explicit?: string): string {
 }
 
 export type Engine = {
+  /** Sidecar index (writable). */
   db: Database
+  /** opencode.db, opened with a read-only connection (never attached). */
+  src: Database
   attachPath: string
   /** opencode's (session_id, time_created, id) index; the fast probes pin it. */
   msgTimeIndex: boolean
@@ -222,13 +226,14 @@ export type Engine = {
 // per row was a measurable share of the cold-build cost. Sync statements are
 // a fixed set; search statements vary with the query shape and get their own
 // small pool so a burst of shapes never evicts the hot sync statements.
-const statementCache = new WeakMap<Database, { sync: Map<string, any>; search: Map<string, any> }>()
+type StmtPool = "sync" | "search" | "src"
+const statementCache = new WeakMap<Database, Record<StmtPool, Map<string, any>>>()
 
-function stmt(engine: Engine, sql: string, pool: "sync" | "search" = "sync"): any {
-  let cache = statementCache.get(engine.db)
+function prepared(db: Database, sql: string, pool: StmtPool): any {
+  let cache = statementCache.get(db)
   if (!cache) {
-    cache = { sync: new Map(), search: new Map() }
-    statementCache.set(engine.db, cache)
+    cache = { sync: new Map(), search: new Map(), src: new Map() }
+    statementCache.set(db, cache)
   }
   const bucket = cache[pool]
   const cached = bucket.get(sql)
@@ -237,9 +242,19 @@ function stmt(engine: Engine, sql: string, pool: "sync" | "search" = "sync"): an
   // Clearing drops the references; bun:sqlite finalizes on GC. Calling
   // finalize() here would risk freeing a statement that an outer call is
   // still stepping, and the caches are bounded anyway.
-  const created = engine.db.prepare(sql)
+  const created = db.prepare(sql)
   bucket.set(sql, created)
   return created
+}
+
+/** Statement on the writable sidecar. */
+function stmt(engine: Engine, sql: string, pool: "sync" | "search" = "sync"): any {
+  return prepared(engine.db, sql, pool)
+}
+
+/** Statement on the read-only source database. */
+function srcStmt(engine: Engine, sql: string): any {
+  return prepared(engine.src, sql, "src")
 }
 
 // Row shapes: the compile-time contract for sqlite selects. bun:sqlite
@@ -279,9 +294,6 @@ type PartRow = {
 type DocRow = { id: number; text: string; kind: string; cjk_text: string; chunk_idx: number }
 type MatchRow = {
   session_id: string
-  title: string | null
-  directory: string
-  time_updated: number
   doc_key: string
   text: string
   kind: string
@@ -321,22 +333,13 @@ function privateFile(file: string): void {
   }
 }
 
-function openSrcAttach(engine: Engine, p: string): void {
-  // Read-only or nothing: attaching writable would let a bug corrupt the live
-  // opencode.db through a fallback path. pathToFileURL percent-encodes "?" and
-  // "#", which plain `file:${path}` would treat as URI query/fragment starts,
-  // and keeps Windows drive letters RFC-compliant.
-  const uri = `${pathToFileURL(p).href}?mode=ro`
-  engine.db.run(`ATTACH DATABASE '${uri.replace(/'/g, "''")}' AS src`)
-}
-
 export function openEngine(explicitDb?: string, log?: (m: string) => void): Engine {
   const p = resolveDbPath(explicitDb)
   const side = sidecarPath()
   const key = `${p}|${side}`
   if (engineCache.engine && engineCache.key === key && !engineCache.engine.error) return engineCache.engine
 
-  const engine: Engine = { db: null as unknown as Database, attachPath: p, msgTimeIndex: false }
+  const engine: Engine = { db: null as unknown as Database, src: null as unknown as Database, attachPath: p, msgTimeIndex: false }
   try {
     privateDir(dirname(side))
     engine.db = new Database(side)
@@ -349,17 +352,22 @@ export function openEngine(explicitDb?: string, log?: (m: string) => void): Engi
     // WAL/SHM are created by the pragmas above, after the first chmod pass.
     privateFile(side)
     engine.db.run("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
-    openSrcAttach(engine, p)
+    // SQLite's URI filenames (`file:...?mode=ro`) are not enabled in every
+    // Bun build: on Linux `ATTACH` of a URI fails with "unable to open
+    // database". Open the source through its own read-only connection instead,
+    // so the write barrier is enforced by the storage engine on every platform.
+    engine.src = new Database(p, { readonly: true })
+    engine.src.run("PRAGMA busy_timeout = 250")
     // Probe the v2 schema; an old db degrades instead of throwing later.
-    engine.db.prepare("SELECT id, title, directory, time_updated, time_archived FROM src.session_v2 LIMIT 1").get()
-    engine.db
-      .prepare("SELECT id, session_id, type, time_created, time_updated, data FROM src.session_message LIMIT 1")
+    engine.src.prepare("SELECT id, title, directory, time_updated, time_archived FROM session_v2 LIMIT 1").get()
+    engine.src
+      .prepare("SELECT id, session_id, type, time_created, time_updated, data FROM session_message LIMIT 1")
       .get()
     // Pinning this index keeps syncBacklog's COUNT on an index scan instead
     // of the 376ms bloom-filter plan. Synthetic/older databases may not have
     // it, so the SQL is only pinned when it exists.
-    engine.msgTimeIndex = !!engine.db
-      .prepare("SELECT 1 AS x FROM src.sqlite_master WHERE type = 'index' AND name = ?")
+    engine.msgTimeIndex = !!engine.src
+      .prepare("SELECT 1 AS x FROM sqlite_master WHERE type = 'index' AND name = ?")
       .get("session_message_session_time_created_id_idx")
 
     // TUI, server and the background builder may open the sidecar at the same
@@ -444,6 +452,11 @@ export function openEngine(explicitDb?: string, log?: (m: string) => void): Engi
     // from scratch instead of leaking one Database per failed attempt.
     try {
       engine.db?.close()
+    } catch {
+      /* already unusable */
+    }
+    try {
+      engine.src?.close()
     } catch {
       /* already unusable */
     }
@@ -743,7 +756,7 @@ function writeMsgWatermark(engine: Engine, row: MsgRow): void {
   setWm(engine, "wm_msg", JSON.stringify([num(row.time_created), row.id]))
 }
 
-const V2_IDS = "SELECT id FROM src.session_v2 WHERE version LIKE '2.%'"
+const V2_IDS = "SELECT id FROM session_v2 WHERE version LIKE '2.%'"
 
 function msgFilter(): string {
   return `(time_created > ? OR (time_created = ? AND id > ?))
@@ -759,13 +772,13 @@ function msgFilter(): string {
  */
 function hasMsgWork(engine: Engine): boolean {
   const wm = readMsgWatermark(engine)
-  const max = num(stmt(engine, "SELECT MAX(time_created) AS m FROM src.session_message").get()?.m)
+  const max = num(srcStmt(engine, "SELECT MAX(time_created) AS m FROM session_message").get()?.m)
   if (max < wm.t) return false
-  return !!stmt(
+  return !!srcStmt(
     engine,
-    `SELECT 1 AS x FROM src.session_message m
+    `SELECT 1 AS x FROM session_message m
      WHERE (m.time_created, m.id) > (?, ?)
-       AND EXISTS (SELECT 1 FROM src.session_v2 v WHERE v.id = m.session_id AND v.version LIKE '2.%')
+       AND EXISTS (SELECT 1 FROM session_v2 v WHERE v.id = m.session_id AND v.version LIKE '2.%')
      LIMIT 1`,
   ).get(wm.t, wm.id)
 }
@@ -779,10 +792,10 @@ type BatchResult = { more: boolean; rows: number }
 function ingestMsgBatch(engine: Engine, deadline: number, charBudget: number): BatchResult {
   const wm = readMsgWatermark(engine)
   const limit = syncBatch()
-  const rows = stmt(
+  const rows = srcStmt(
     engine,
     `SELECT id, session_id, type, time_created, time_updated, data
-     FROM src.session_message
+     FROM session_message
      WHERE ${msgFilter()}
      ORDER BY time_created, id
      LIMIT ?`,
@@ -794,7 +807,7 @@ function ingestMsgBatch(engine: Engine, deadline: number, charBudget: number): B
 
 function readPartWatermark(engine: Engine): number {
   const wm = Number(getWm(engine, "wm_part_rowid") || 0)
-  const max = num(stmt(engine, "SELECT MAX(rowid) AS m FROM src.session_part").get()?.m)
+  const max = num(srcStmt(engine, "SELECT MAX(rowid) AS m FROM session_part").get()?.m)
   if (max < wm) {
     // VACUUM may renumber rowids; replay from the start (upserts are idempotent).
     partResets++
@@ -813,9 +826,9 @@ function hasPartWork(engine: Engine): boolean {
   // Fast rowid probe. ingestPartBatch() now consumes non-v2 text parts too
   // (skipping them in ingestParts) and advances the watermark past them, so a
   // v1 part can no longer keep this probe true forever and block seeding.
-  return !!stmt(
+  return !!srcStmt(
     engine,
-    `SELECT 1 AS x FROM src.session_part WHERE rowid > ? AND type IN (${partTypesSql()}) LIMIT 1`,
+    `SELECT 1 AS x FROM session_part WHERE rowid > ? AND type IN (${partTypesSql()}) LIMIT 1`,
   ).get(readPartWatermark(engine))
 }
 
@@ -840,11 +853,11 @@ const PART_COLUMNS = `p.message_id AS message_id, p.ordinal AS ordinal,
 function ingestPartBatch(engine: Engine, deadline: number, charBudget: number): BatchResult {
   const wm = readPartWatermark(engine)
   const limit = syncBatch()
-  const rows = stmt(
+  const rows = srcStmt(
     engine,
     `SELECT p.rowid AS rowid, ${PART_COLUMNS},
-            EXISTS (SELECT 1 FROM src.session_v2 v WHERE v.id = p.session_id AND v.version LIKE '2.%') AS is_v2
-     FROM src.session_part p
+            EXISTS (SELECT 1 FROM session_v2 v WHERE v.id = p.session_id AND v.version LIKE '2.%') AS is_v2
+     FROM session_part p
      WHERE p.rowid > ? AND p.type IN (${partTypesSql()})
      ORDER BY p.rowid
      LIMIT ?`,
@@ -867,22 +880,57 @@ type SessionCursor = {
   part_ord: number
 }
 
+type LiveSession = { id: string; time_updated: number }
+
+/** Indexed watermark and cursors; `prev` is separate from the session time. */
+type CursorState = {
+  id: string
+  prev: number
+  stage: string
+  msg_t: number
+  msg_id: string
+  part_t: number
+  part_mid: string
+  part_ord: number
+}
+
+/** v2 sessions (id + update time) from the read-only source connection. */
+function liveSessions(engine: Engine): LiveSession[] {
+  return srcStmt(engine, "SELECT id, time_updated FROM session_v2 WHERE version LIKE '2.%'").all() as LiveSession[]
+}
+
+/** Per-session cursors from the sidecar, keyed by session id. */
+function sessionCursors(engine: Engine): Map<string, CursorState> {
+  const rows = stmt(
+    engine,
+    `SELECT session_id AS id, time_updated AS prev, stage, msg_t, msg_id, part_t, part_mid, part_ord
+     FROM sess_wm`,
+  ).all() as CursorState[]
+  return new Map(rows.map((row) => [row.id, row]))
+}
+
+/**
+ * A session needs work when it changed since its watermark, or when a message
+ * edit is still above msg_t (the seed/drain race). Streaming sessions wait for
+ * the grace window; a seeded-but-undrained cursor (prev 0) and future
+ * timestamps (clock skew, imports) are handled immediately.
+ */
+function sessionNeedsWork(session: LiveSession, state: CursorState | undefined, now: number): boolean {
+  const prev = state?.prev ?? 0
+  const due =
+    session.time_updated > prev || (state?.stage === "msg" && state.msg_t < session.time_updated)
+  if (!due) return false
+  return prev === 0 || session.time_updated <= now - streamGraceMs() || session.time_updated > now
+}
+
 function hasSessionWork(engine: Engine): boolean {
   if (!getWm(engine, "sess_seeded")) return false
-  // Sessions updated within the grace window are still streaming; they are
-  // replayed on a later pass instead of on every keystroke-driven sync.
-  // Timestamps beyond now (clock skew, imports) are handled immediately.
   const now = Date.now()
-  return !!stmt(
-    engine,
-    `SELECT 1 AS x FROM src.session_v2 v
-     LEFT JOIN sess_wm w ON w.session_id = v.id
-     WHERE v.version LIKE '2.%'
-       AND (v.time_updated > COALESCE(w.time_updated, 0)
-            OR (w.stage = 'msg' AND w.msg_t < w.time_updated))
-       AND (COALESCE(w.time_updated, 0) = 0 OR v.time_updated <= ? OR v.time_updated > ?)
-     LIMIT 1`,
-  ).get(now - streamGraceMs(), now)
+  const cursors = sessionCursors(engine)
+  for (const session of liveSessions(engine)) {
+    if (sessionNeedsWork(session, cursors.get(session.id), now)) return true
+  }
+  return false
 }
 
 function saveCursor(engine: Engine, cursor: SessionCursor): void {
@@ -915,32 +963,39 @@ function ingestChangedBatch(engine: Engine, deadline: number, charBudget: number
   if (!getWm(engine, "sess_seeded")) return { more: false, rows: 0, sessions: 0 }
   const limit = syncBatch()
   const now = Date.now()
-  const changed = stmt(
-    engine,
-    `SELECT v.id AS id, v.time_updated AS time_updated,
-            COALESCE(w.time_updated, 0) AS prev,
-            COALESCE(w.stage, 'msg') AS stage,
-            COALESCE(w.msg_t, 0) AS msg_t, COALESCE(w.msg_id, '') AS msg_id,
-            COALESCE(w.part_t, 0) AS part_t, COALESCE(w.part_mid, '') AS part_mid,
-            COALESCE(w.part_ord, -1) AS part_ord
-     FROM src.session_v2 v
-     LEFT JOIN sess_wm w ON w.session_id = v.id
-     WHERE v.version LIKE '2.%'
-       AND (v.time_updated > COALESCE(w.time_updated, 0)
-            OR (w.stage = 'msg' AND w.msg_t < w.time_updated))
-       AND (COALESCE(w.time_updated, 0) = 0 OR v.time_updated <= ? OR v.time_updated > ?)
-     ORDER BY v.time_updated
-     LIMIT ?`,
-  ).all(now - streamGraceMs(), now, activeSessionBudget()) as SessionCursor[]
+  // The cursor lives in the sidecar and the session in the source database;
+  // join them in JS so neither connection needs a cross-database ATTACH.
+  const cursors = sessionCursors(engine)
+  const changed = liveSessions(engine)
+    .map((session) => {
+      const state = cursors.get(session.id)
+      const cursor: SessionCursor = {
+        id: session.id,
+        // saveCursor() advances the watermark to this value once drained.
+        time_updated: session.time_updated,
+        prev: state?.prev ?? 0,
+        stage: state?.stage ?? "msg",
+        msg_t: state?.msg_t ?? 0,
+        msg_id: state?.msg_id ?? "",
+        part_t: state?.part_t ?? 0,
+        part_mid: state?.part_mid ?? "",
+        part_ord: state?.part_ord ?? -1,
+      }
+      return { session, state, cursor }
+    })
+    .filter(({ session, state }) => sessionNeedsWork(session, state, now))
+    .sort((a, b) => a.session.time_updated - b.session.time_updated)
+    .slice(0, activeSessionBudget())
+    .map(({ cursor }) => cursor)
   let rows = 0
   let more = changed.length >= activeSessionBudget()
   for (const cursor of changed) {
     if (performance.now() >= deadline) return { more: true, rows, sessions: changed.length }
     if (cursor.stage === "part") {
-      const parts = stmt(
+      const parts = srcStmt(
         engine,
         `SELECT ${PART_COLUMNS}
-         FROM src.session_part p
+         FROM session_part p
          WHERE p.session_id = ? AND p.type IN (${partTypesSql()})
            AND (p.time_updated > ? OR (p.time_updated = ?
                 AND (p.message_id > ? OR (p.message_id = ? AND p.ordinal > ?))))
@@ -979,10 +1034,10 @@ function ingestChangedBatch(engine: Engine, deadline: number, charBudget: number
       })
       continue
     }
-    const messages = stmt(
+    const messages = srcStmt(
       engine,
       `SELECT id, session_id, type, time_created, time_updated, data
-       FROM src.session_message
+       FROM session_message
        WHERE session_id = ? AND (time_updated > ? OR (time_updated = ? AND id > ?))
        ORDER BY time_updated, id
        LIMIT ?`,
@@ -1014,11 +1069,12 @@ function seedSessions(engine: Engine): boolean {
   // A message edited in that same window stays above msg_t, and
   // hasSessionWork() keeps the session eligible after the part drain while
   // stage='msg' and msg_t < time_updated, so the delta is replayed too.
-  engine.db.run(
+  const insert = stmt(
+    engine,
     `INSERT OR REPLACE INTO sess_wm(session_id, time_updated, stage, msg_t, msg_id, part_t, part_mid, part_ord)
-     SELECT id, 0, 'part', time_updated, '', 0, '', -1
-     FROM src.session_v2 WHERE version LIKE '2.%'`,
+     VALUES (?, 0, 'part', ?, '', 0, '', -1)`,
   )
+  for (const session of liveSessions(engine)) insert.run(session.id, session.time_updated)
   setWm(engine, "sess_seeded", "1")
   return true
 }
@@ -1141,10 +1197,10 @@ export function engineStatus(engine: Engine): EngineStatus {
 function syncBacklog(engine: Engine, wm: MsgWatermark): number {
   try {
     const pin = engine.msgTimeIndex ? "INDEXED BY session_message_session_time_created_id_idx" : ""
-    const row = stmt(
+    const row = srcStmt(
       engine,
       `SELECT COUNT(*) AS c FROM (${V2_IDS}) s
-       JOIN src.session_message m ${pin}
+       JOIN session_message m ${pin}
          ON m.session_id = s.id AND (m.time_created > ? OR (m.time_created = ? AND m.id > ?))`,
     ).get(wm.t, wm.t, wm.id)
     return num(row?.c)
@@ -1231,9 +1287,9 @@ const sessionMeta = {
       // COUNT + MAX(time_updated) misses in-place title edits (title changes
       // do not always bump time_updated); TOTAL(length(title)) closes that
       // hole for the cost of one covering scan (~0.2ms at 1.7k sessions).
-      const stampRow = engine.db
+      const stampRow = engine.src
         .prepare(
-          "SELECT COUNT(*) AS c, MAX(time_updated) AS m, TOTAL(LENGTH(title)) AS l FROM src.session_v2",
+          "SELECT COUNT(*) AS c, MAX(time_updated) AS m, TOTAL(LENGTH(title)) AS l FROM session_v2",
         )
         .get() as { c: number; m: number | null; l: number | null } | undefined
       const stamp = `${num(stampRow?.c)}:${num(stampRow?.m)}:${num(stampRow?.l)}`
@@ -1242,9 +1298,9 @@ const sessionMeta = {
         this.lastLoad = { ms: performance.now() - started, hit: true }
         return cached
       }
-      const rows = engine.db
+      const rows = engine.src
         .prepare(
-          `SELECT id, title, directory, time_updated, parent_id FROM src.session_v2 WHERE version LIKE '2.%'`,
+          `SELECT id, title, directory, time_updated, parent_id FROM session_v2 WHERE version LIKE '2.%' AND time_archived IS NULL`,
         )
         .all() as SessionRow[]
       const byId = new Map<string, SessionMeta>()
@@ -1595,29 +1651,19 @@ function windowFor(text: string, terms: string[], max: number): string {
   return windowLine(oneLine(text), terms, max)
 }
 
-/** Shared WHERE tail for doc queries (scope, time bounds, exclusions). */
-function docConditions(parsed: ParsedQuery, scope: Scope, cwd: string): { sql: string; args: unknown[] } {
-  const conds = ["s.time_archived IS NULL", "s.version LIKE '2.%'"]
+/**
+ * Sidecar-local WHERE tail: `-term` exclusions only. Scope, archived state and
+ * time bounds are session metadata that lives in the source database, so they
+ * are applied in JS after the FTS query (see `inScope`).
+ */
+function docConditions(parsed: ParsedQuery): { sql: string; args: unknown[] } {
+  const conds: string[] = []
   const args: unknown[] = []
-  if (scope === "dir") {
-    conds.push("s.directory = ?")
-    args.push(cwd)
-  }
-  if (parsed.after != null) {
-    conds.push("s.time_updated >= ?")
-    args.push(parsed.after)
-  }
-  if (parsed.before != null) {
-    conds.push("s.time_updated <= ?")
-    args.push(parsed.before)
-  }
-  // `-term` must exclude title hits too (handled in titleMatches); here it
-  // filters the document text itself.
   for (const term of parsed.exclude) {
     conds.push("d.text NOT LIKE ? ESCAPE '\\'")
     args.push(`%${escapeLike(term)}%`)
   }
-  return { sql: conds.join(" AND "), args }
+  return { sql: conds.length ? conds.join(" AND ") : "1 = 1", args }
 }
 
 type TermRows = { rows: MatchRow[]; path: SearchMetrics["path"]; capped: boolean }
@@ -1629,8 +1675,7 @@ function runTermQuery(engine: Engine, group: QueryGroup, cond: { sql: string; ar
     .map((term) => (term.phrase ? phraseExpr(term.text) : shortTermExpr(term.text)))
     .join(" AND ")
   if (!longExpr && !shortExpr) return { rows: [], path: "none", capped: false }
-  const selectCols = `SELECT d.session_id AS session_id, s.title AS title, s.directory AS directory,
-                             s.time_updated AS time_updated, d.doc_key AS doc_key,
+  const selectCols = `SELECT d.session_id AS session_id, d.doc_key AS doc_key,
                              d.text AS text, d.kind AS kind`
   let rows: MatchRow[] = []
   let path: SearchMetrics["path"] = "none"
@@ -1642,7 +1687,6 @@ function runTermQuery(engine: Engine, group: QueryGroup, cond: { sql: string; ar
       engine,
       `${selectCols}, bm25(msgfts_cjk) AS score
        FROM msgfts_cjk f JOIN docs d ON d.id = f.rowid
-       JOIN src.session_v2 s ON s.id = d.session_id
        WHERE msgfts_cjk MATCH ?
          AND d.id IN (SELECT rowid FROM msgfts WHERE msgfts MATCH ?)
          AND ${cond.sql}
@@ -1664,7 +1708,6 @@ function runTermQuery(engine: Engine, group: QueryGroup, cond: { sql: string; ar
       engine,
       `${selectCols}, ${broad ? "0" : "bm25(msgfts_cjk)"} AS score
        FROM msgfts_cjk f JOIN docs d ON d.id = f.rowid
-       JOIN src.session_v2 s ON s.id = d.session_id
        WHERE msgfts_cjk MATCH ?
          AND ${cond.sql}
        ORDER BY ${broad ? "f.rowid DESC" : "score"}
@@ -1677,7 +1720,6 @@ function runTermQuery(engine: Engine, group: QueryGroup, cond: { sql: string; ar
       engine,
       `${selectCols}, bm25(msgfts) AS score
        FROM msgfts f JOIN docs d ON d.id = f.rowid
-       JOIN src.session_v2 s ON s.id = d.session_id
        WHERE msgfts MATCH ?
          AND ${cond.sql}
        ORDER BY score
@@ -1739,11 +1781,22 @@ export function search(
   }
 
   const queryStarted = performance.now()
-  const cond = docConditions(parsed, scope, cwd)
+  const cond = docConditions(parsed)
   let rows: MatchRow[] = []
   let path: SearchMetrics["path"] = "none"
   let capped = false
   let error: string | undefined
+  // Scope, archived state and time bounds live in the source database, which
+  // is a separate connection from the sidecar; apply them here instead of
+  // joining across databases.
+  const inScope = (sessionId: string): boolean => {
+    const meta = index.byId.get(sessionId)
+    if (!meta) return false
+    if (scope === "dir" && meta.directory !== cwd) return false
+    if (parsed.after != null && meta.timeUpdated < parsed.after) return false
+    if (parsed.before != null && meta.timeUpdated > parsed.before) return false
+    return true
+  }
   try {
     for (const group of parsed.groups) {
       const result = runTermQuery(engine, group, cond)
@@ -1758,7 +1811,7 @@ export function search(
         const count = result.rows.length
         for (let i = 0; i < count; i++) result.rows[i].score = count <= 1 ? 0 : i / (count - 1)
       }
-      rows.push(...result.rows)
+      rows.push(...result.rows.filter((row) => inScope(row.session_id)))
     }
   } catch (e) {
     error = String(e instanceof Error ? e.message : e)
@@ -1802,9 +1855,6 @@ export function search(
   for (const tr of titleRows) {
     rows.push({
       session_id: tr.id,
-      title: tr.title,
-      directory: tr.directory,
-      time_updated: tr.time_updated,
       doc_key: `title:${tr.id}`,
       text: tr.title || "",
       kind: "title",
@@ -1859,13 +1909,12 @@ function recentSessions(
     let cursorT = Number.MAX_SAFE_INTEGER
     let cursorId = "\uffff"
     while (hits.length < limit) {
-      const rows = stmt(
+      const rows = srcStmt(
         engine,
-        `SELECT id, title, directory, time_updated, parent_id FROM src.session_v2
+        `SELECT id, title, directory, time_updated, parent_id FROM session_v2
          WHERE ${conds.join(" AND ")}
            AND (time_updated < ? OR (time_updated = ? AND id < ?))
          ORDER BY time_updated DESC, id DESC LIMIT ?`,
-        "search",
       ).all(...args, cursorT, cursorT, cursorId, batch) as SessionRow[]
       if (!rows.length) break
       for (const row of rows) {
@@ -1940,7 +1989,6 @@ function groupSessions(
         cur.bestScore = row.score
         cur.bestText = row.text
       }
-      cur.timeUpdated = Math.max(cur.timeUpdated, num(row.time_updated))
       if (row.session_id !== root) cur.children.add(row.session_id)
       continue
     }
@@ -1952,7 +2000,7 @@ function groupSessions(
       titleHit: isTitle,
       bestScore: isTitle ? 0 : row.score,
       bestText: row.text,
-      timeUpdated: num(row.time_updated),
+      timeUpdated: index.byId.get(root)?.timeUpdated ?? 0,
       children: new Set(row.session_id !== root ? [row.session_id] : []),
     })
   }
@@ -2059,13 +2107,12 @@ function titleMatches(
       // is the only path that can surface a session whose body never mentions
       // the terms. 100 per group is above the UI result cap, so a normal query
       // no longer truncates silently.
-      const rows = stmt(
+      const rows = srcStmt(
         engine,
-        `SELECT id, title, directory, time_updated, parent_id FROM src.session_v2
+        `SELECT id, title, directory, time_updated, parent_id FROM session_v2
          WHERE ${conds.join(" AND ")} AND ${titleSql}
          ORDER BY time_updated DESC
          LIMIT 100`,
-        "search",
       ).all(...args, ...terms.map((term) => `%${escapeLike(term)}%`)) as SessionRow[]
       for (const row of rows) if (!byId.has(row.id)) byId.set(row.id, row)
     }
@@ -2083,23 +2130,22 @@ export function pruneIndex(engine: Engine): { removed: number } {
   if (engine.error || !engine.db) return { removed: 0 }
   let removed = 0
   try {
-    const stale = engine.db
-      .prepare(
-        `SELECT DISTINCT session_id FROM (
-           SELECT d.session_id AS session_id FROM docs d
-             LEFT JOIN src.session_v2 s ON s.id = d.session_id
-             WHERE s.id IS NULL OR s.version NOT LIKE '2.%'
-           UNION
-           SELECT sd.session_id AS session_id FROM sess_docs sd
-             LEFT JOIN src.session_v2 s ON s.id = sd.session_id
-             WHERE s.id IS NULL OR s.version NOT LIKE '2.%'
-           UNION
-           SELECT w.session_id AS session_id FROM sess_wm w
-             LEFT JOIN src.session_v2 s ON s.id = w.session_id
-             WHERE s.id IS NULL OR s.version NOT LIKE '2.%'
-         )`,
-      )
-      .all() as StaleSession[]
+    // Live ids come from the read-only source connection; compare them here
+    // rather than joining across two database connections.
+    const live = new Set(
+      (srcStmt(engine, "SELECT id FROM session_v2 WHERE version LIKE '2.%'").all() as Array<{ id: string }>).map(
+        (row) => row.id,
+      ),
+    )
+    const known = stmt(
+      engine,
+      `SELECT DISTINCT session_id FROM (
+         SELECT session_id FROM docs
+         UNION SELECT session_id FROM sess_docs
+         UNION SELECT session_id FROM sess_wm
+       )`,
+    ).all() as StaleSession[]
+    const stale = known.filter((row) => !live.has(row.session_id))
     // The common case is clean; do not take a write transaction for it.
     if (!stale.length) return { removed: 0 }
     const tx = engine.db.transaction(() => {
